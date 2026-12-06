@@ -73,6 +73,11 @@ public class CassandraServer implements Cassandra.Iface
 
     private final static int COUNT_PAGE_SIZE = 1024;
 
+    // thesis: which client aliases are applied on this server, and how long
+    // a write waits on an alias before giving up
+    private static final AliasTracker aliasTracker = new AliasTracker();
+    private static final long ALIAS_WAIT_MS = 10000;
+
     // thread local state containing session information
     public final ThreadLocal<ClientState> clientState = new ThreadLocal<ClientState>()
     {
@@ -634,8 +639,23 @@ public class CassandraServer implements Cassandra.Iface
         LamportClock.updateTime(lts);
         logger.debug("insert");
 
-        internal_insert(key, column_parent, column, consistency_level, deps);
+        // thesis: pull alias markers out of deps and wait for the writes
+        // this one has to come after (does nothing if there are no markers)
+        AliasGate.Prepared prepared;
+        try {
+            prepared = AliasGate.before(deps, aliasTracker, ALIAS_WAIT_MS);
+        } catch (TimeoutException e) {
+            throw new TimedOutException();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new TimedOutException();
+        }
+
+        internal_insert(key, column_parent, column, consistency_level, prepared.realDeps);
         assert column.timestamp != 0 : "Column timestamp must have been set by now";
+
+        // thesis: record the alias so writes waiting on it can go
+        AliasGate.after(prepared, aliasTracker, key, column.timestamp);
         if (logger.isTraceEnabled()) {
             logger.trace("insert({}, {}, {}, {}, {}, {}) = {}", new Object[]{ByteBufferUtil.bytesToHex(key), column_parent, column, consistency_level, deps, lts, column.timestamp});
         }

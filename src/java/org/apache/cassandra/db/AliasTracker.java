@@ -1,9 +1,14 @@
 package org.apache.cassandra.db;
 
+import java.nio.ByteBuffer;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+import org.apache.cassandra.thrift.Dep;
 
 /**
  * Thesis change, step A: a record of which client aliases have been
@@ -33,6 +38,12 @@ public class AliasTracker
         TreeSet<Long> above = new TreeSet<Long>();
     }
 
+    // one latch per alias that somebody is waiting on. guarded by this.
+    // (a single notifyAll woke every waiter on every write, which got
+    // slow with many writes waiting at once)
+    private final Map<Long, CountDownLatch> latches =
+        new HashMap<Long, CountDownLatch>();
+
     private final Map<Long, ClientAliases> perClient =
         new HashMap<Long, ClientAliases>();
 
@@ -54,6 +65,28 @@ public class AliasTracker
         return alias & 0xFFFFFFFFL;
     }
 
+    // what each applied alias turned into: the key and the version the
+    // server gave it. a later write that waited on the alias needs this
+    // as its real dependency. (never pruned yet, fine for experiments)
+    private final Map<Long, Dep> appliedDeps = new HashMap<Long, Dep>();
+
+    // same as markApplied(alias) but also remembers the key and version
+    public synchronized void markApplied(long alias, ByteBuffer key,
+                                         long version)
+    {
+        // copy the key bytes, the network buffer may be reused
+        byte[] bytes = new byte[key.remaining()];
+        key.duplicate().get(bytes);
+        appliedDeps.put(alias, new Dep(ByteBuffer.wrap(bytes), version));
+        markApplied(alias);
+    }
+
+    // the real dependency for an applied alias, null if never recorded
+    public synchronized Dep depFor(long alias)
+    {
+        return appliedDeps.get(alias);
+    }
+
     // call this once the write with this alias is applied locally
     public synchronized void markApplied(long alias)
     {
@@ -72,7 +105,11 @@ public class AliasTracker
         while (c.above.remove(c.lowWater)) {
             c.lowWater++;
         }
-        notifyAll(); // wake anyone waiting on an alias
+        // wake only the writes waiting on this exact alias
+        CountDownLatch l = latches.remove(alias);
+        if (l != null) {
+            l.countDown();
+        }
     }
 
     // has the write with this alias been applied here?
@@ -106,19 +143,34 @@ public class AliasTracker
      * timeoutMs passes. Returns true if all were applied in time.
      * This is the "local dependency check" a write waits on.
      */
-    public synchronized boolean awaitApplied(Collection<Long> aliases,
-                                             long timeoutMs)
+    public boolean awaitApplied(Collection<Long> aliases, long timeoutMs)
         throws InterruptedException
     {
         long deadline = System.currentTimeMillis() + timeoutMs;
-        while (!allAppliedLocked(aliases)) {
+        while (true) {
+            CountDownLatch latch = null;
+            synchronized (this) {
+                // find the first alias that is not applied yet
+                for (long alias : aliases) {
+                    if (!isAppliedLocked(alias)) {
+                        latch = latches.get(alias);
+                        if (latch == null) {
+                            latch = new CountDownLatch(1);
+                            latches.put(alias, latch);
+                        }
+                        break;
+                    }
+                }
+            }
+            if (latch == null) {
+                return true; // everything is applied
+            }
             long left = deadline - System.currentTimeMillis();
-            if (left <= 0) {
+            if (left <= 0 || !latch.await(left, TimeUnit.MILLISECONDS)) {
                 return false;
             }
-            wait(left); // releases the lock until markApplied wakes us
+            // that alias is applied now, loop to check the rest
         }
-        return true;
     }
 
     // for tests: how many applied aliases are being held above lowWater
